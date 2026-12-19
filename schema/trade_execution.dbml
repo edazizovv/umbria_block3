@@ -1,17 +1,254 @@
 Enum order_status {
-  pending
-  filled
-  cancelled
-  rejected
+  PENDING_SUBMISSION
+  PENDING_ACKNOWLEDGEMENT
+  SUBMITTED_ACTIVE
+  PARTIALLY_FILLED
+  FILLED
+  CANCELLED
+  EXPIRED
+  REJECTED
+  FAILED
+}
+
+Enum order_role {
+  ENTRY
+  TAKE_PROFIT
+  STOP_LOSS
+  TIME_EXIT
+}
+
+Enum order_side {
+  BUY
+  SELL
+}
+
+Enum order_type {
+  LIMIT
+  STOP_LIMIT
+  // MARKET orders currently disfavored; may be added later if needed
+}
+
+Enum time_in_force {
+  DAY
+  GTC
+  IOC
+  FOK
+  GTD
+}
+
+Enum entry_trigger_condition {
+  ABOVE
+  BELOW
+}
+
+Enum order_event_type {
+  CREATED
+  SUBMITTED
+  ACCEPTED
+  REJECTED
+  PARTIAL_FILL
+  FILLED
+  CANCEL_REQUESTED
+  CANCELLED
+  EXPIRED
+  REPLACED
+  REPLACE_REJECTED
+  ERROR
+}
+
+Enum market_status_type {
+  OPEN
+  CLOSED
+  HALTED
+  PRE_MARKET
+  POST_MARKET
+  UNKNOWN
+}
+
+// ============================================================
+// CORE EXECUTION ENTITIES
+// ============================================================
+
+Table trade_intents {
+  id                       uuid [pk]
+  source_id                varchar(255) [not null]
+  account_id               varchar(255) [not null]
+  instrument_id            uuid [not null, ref: > instruments.id]
+  side                     order_side [not null]
+  quantity                 decimal(30,10) [not null] // absolute trade quantity
+  entry_trigger_price      decimal(30,10) [null]
+  entry_trigger_condition  entry_trigger_condition [null]
+  entry_limit_price        decimal(30,10) [not null] // mandatory; wide placeholder bounds when one side not restrictive
+  entry_valid_until        timestamp [not null]
+  take_profit_price        decimal(30,10) [null]
+  stop_loss_price          decimal(30,10) [null]
+  exit_at                  timestamp [null]
+  created_at               timestamp [not null, default: `now()`]
+  updated_at               timestamp [not null, default: `now()`]
+  metadata                 jsonb [null]
+
+  Note: "Quantity is an absolute trade quantity, not a target position or position delta."
+  Note: "entry_valid_until is mandatory. The decision system must account for the validity of its opportunity."
+  Note: "Both price bounds must be specified. entry_limit_price is the mandatory field; min_price/max_price semantics reconciled to this field."
+  Note: "Take-profit and stop-loss parameters belong to their respective TradeIntent. They must not automatically carry over to subsequent TradeIntents."
+}
+
+Table trade_groups {
+  id                   uuid [pk]
+  max_unhedged_time    interval [not null]
+  max_unhedged_quantity decimal(30,10) [not null]
+  created_at           timestamp [not null, default: `now()`]
+  updated_at           timestamp [not null, default: `now()`]
+
+  Note: "Bounded-exposure approach: permit imperfect simultaneity while limiting the time and quantity of unhedged exposure."
+}
+
+Table trade_group_intents {
+  trade_group_id  uuid [not null, ref: > trade_groups.id]
+  trade_intent_id uuid [not null, ref: > trade_intents.id, unique]
+
+  Indexes {
+    (trade_group_id, trade_intent_id) [pk]
+  }
+
+  Note: "Exclusive-membership relationship: A TradeIntent can belong to at most one TradeGroup. A TradeIntent may also remain ungrouped."
 }
 
 Table orders {
-  id           uuid [pk]
-  symbol       varchar(20) [not null]
-  side         varchar(4) [not null] // buy/sell
-  quantity     decimal(18,8) [not null]
-  price        decimal(18,8)
-  status       order_status [not null, default: 'pending']
-  created_at   timestamp [not null, default: `now()`]
-  updated_at   timestamp [not null, default: `now()`]
+  id                  uuid [pk]
+  trade_intent_id     uuid [not null, ref: > trade_intents.id]
+  broker_id           varchar(50) [not null] // e.g., 'alpaca', 'kraken'
+  broker_account_id   varchar(255) [not null]
+  broker_order_id     varchar(255) [null] // assigned by broker after submission
+  client_order_id     varchar(255) [not null, unique] // our idempotency key
+  order_role          order_role [not null]
+  order_type          order_type [not null]
+  side                order_side [not null]
+  quantity            decimal(30,10) [not null]
+  filled_quantity     decimal(30,10) [not null, default: 0]
+  limit_price         decimal(30,10) [null]
+  stop_price          decimal(30,10) [null]
+  time_in_force       time_in_force [not null, default: 'DAY']
+  expire_at           timestamp [null] // for GTD
+  status              order_status [not null, default: 'PENDING_SUBMISSION']
+  submitted_at        timestamp [null]
+  accepted_at         timestamp [null]
+  filled_at           timestamp [null]
+  cancelled_at        timestamp [null]
+  failed_at           timestamp [null]
+  failure_reason      text [null]
+  avg_fill_price      decimal(30,10) [null]
+  created_at          timestamp [not null, default: `now()`]
+  updated_at          timestamp [not null, default: `now()`]
+  metadata            jsonb [null]
+
+  Note: "Every Order must reference a TradeIntent through trade_intent_id."
+  Note: "Orders without a TradeIntent are prohibited, including manual emergency orders."
+  Note: "One Order represents exactly one instruction submitted to one broker."
+  Note: "Each Order has exactly one order_role."
+  Note: "OCO functionality is represented by two separate Orders, not one multipurpose Order."
+  Note: "Market orders are currently disfavored; the design leans toward prohibiting them."
+  Note: "The internal design remains generic rather than reproducing broker-specific order models."
+}
+
+Table order_events {
+  id                   uuid [pk]
+  order_id             uuid [not null, ref: > orders.id]
+  event_type           order_event_type [not null]
+  event_timestamp      timestamp [not null, default: `now()`]
+  broker_event_id      varchar(255) [null] // broker-assigned event identifier
+  broker_execution_id  varchar(255) [null] // broker-assigned execution/fill identifier
+  quantity             decimal(30,10) [null] // for fill events
+  price                decimal(30,10) [null] // for fill events
+  previous_status      order_status [null]
+  new_status           order_status [null]
+  raw_payload          jsonb [null] // broker-specific details not justified by generic columns
+  created_at           timestamp [not null, default: `now()`]
+
+  Note: "Order stores the current state; OrderEvent preserves the sequence of events that produced that state."
+  Note: "Both broker_event_id and broker_execution_id are nullable."
+  Note: "Deduplication must account for broker and account scope where applicable."
+  Note: "Broker-specific details that do not justify generic columns should be retained in raw_payload (metadata)."
+  Note: "Event granularity should be sufficient for future process mining."
+  Note: "Alpaca: event_id (lexically sortable, monotonically increasing) maps to broker_event_id; execution_id maps to broker_execution_id."
+}
+
+// ============================================================
+// SUPPORTING ENTITIES
+// ============================================================
+
+Table markets {
+  id                  uuid [pk]
+  broker_id           varchar(50) [not null]
+  code                varchar(50) [not null] // broker-scoped unique code
+  name                varchar(255) [not null]
+  external_market_id  varchar(255) [null] // exchange/venue identifier independent of broker
+  description         text [null]
+  is_active           boolean [not null, default: true]
+  created_at          timestamp [not null, default: `now()`]
+  updated_at          timestamp [not null, default: `now()`]
+
+  Indexes {
+    (broker_id, code) [unique]
+  }
+
+  Note: "Market represents a broker-specific trading environment. The scope of 'Market' (broker-specific vs exchange-independent) is an open question."
+  Note: "Alpaca provides Calendar and Clock APIs. Kraken Spot is generally 24/7; system status is separate."
+}
+
+Table instruments {
+  id                   uuid [pk]
+  market_id            uuid [not null, ref: > markets.id]
+  symbol               varchar(50) [not null] // broker-specific symbol
+  base_asset           varchar(20) [not null]
+  quote_asset          varchar(20) [not null]
+  name                 varchar(255) [null]
+  tick_size            decimal(30,10) [not null]
+  lot_size             decimal(30,10) [not null]
+  min_order_size       decimal(30,10) [not null]
+  max_order_size       decimal(30,10) [null]
+  status               varchar(50) [not null, default: 'active'] // active, delisted, suspended
+  created_at           timestamp [not null, default: `now()`]
+  updated_at           timestamp [not null, default: `now()`]
+
+  Indexes {
+    (market_id, symbol) [unique]
+  }
+
+  Note: "Instrument = what is being traded. Market = where/how it is traded."
+  Note: "DONE_FOR_DAY is an Order lifecycle concept, not a MarketStatus."
+}
+
+Table trading_schedules {
+  id              uuid [pk]
+  market_id       uuid [not null, ref: > markets.id]
+  session_name    varchar(50) [not null] // e.g., 'regular', 'pre_market', 'post_market'
+  day_of_week     int [not null] // 0=Sunday ... 6=Saturday
+  open_time       time [not null]
+  close_time      time [not null]
+  timezone        varchar(50) [not null, default: 'UTC']
+  is_active       boolean [not null, default: true]
+  created_at      timestamp [not null, default: `now()`]
+  updated_at      timestamp [not null, default: `now()`]
+
+  Indexes {
+    (market_id, session_name, day_of_week) [unique]
+  }
+
+  Note: "TradingSchedule = when the market is scheduled to trade."
+  Note: "Time-in-force determines how long an Order remains valid."
+}
+
+Table market_statuses {
+  id                   uuid [pk]
+  market_id            uuid [not null, ref: > markets.id]
+  status               market_status_type [not null]
+  observed_at          timestamp [not null, default: `now()`]
+  source               varchar(50) [not null] // e.g., 'alpaca_clock', 'kraken_system_status'
+  reason               text [null]
+  next_scheduled_change timestamp [null]
+  created_at           timestamp [not null, default: `now()`]
+
+  Note: "MarketStatus = observed operational status of a market."
+  Note: "Alpaca provides Clock API; Kraken has separate system status endpoint."
 }
