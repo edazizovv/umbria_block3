@@ -1,0 +1,17 @@
+Enum order_status {
+  pending
+  filled
+  cancelled
+  rejected
+}
+
+Table orders {
+  id           uuid [pk]
+  symbol       varchar(20) [not null]
+  side         varchar(4) [not null] // buy/sell
+  quantity     decimal(18,8) [not null]
+  price        decimal(18,8)
+  status       order_status [not null, default: 'pending']
+  created_at   timestamp [not null, default: `now()`]
+  updated_at   timestamp [not null, default: `now()`]
+}
